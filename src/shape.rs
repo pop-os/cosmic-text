@@ -358,16 +358,61 @@ fn shape_run(
         )
     };
 
-    //TODO: improve performance!
+    let run = &line[start_run..end_run];
+    let mut upgrades = HashSet::default();
+    let mut emojis = HashSet::default();
+
+    if (!font.color || !missing.is_empty()) && !run.is_ascii() {
+        for (offset, grapheme) in run.grapheme_indices(true) {
+            if !grapheme.is_ascii() && emojis::get(grapheme).is_some() {
+                let pos = start_run + offset;
+                if missing.contains(&pos) {
+                    emojis.insert(pos);
+                } else if !font.color {
+                    upgrades.insert(pos);
+                }
+            }
+        }
+    }
+
+    // Emojis go first to avoid drawing those drudge monotones
+    if !upgrades.is_empty() || !emojis.is_empty() {
+        for emoji_font in font_iter.emoji_fonts() {
+            let mut fb_glyphs = Vec::new();
+            let scratch = font_iter.shape_caches();
+            let fb_missing = shape_fallback(
+                scratch,
+                &mut fb_glyphs,
+                &emoji_font,
+                line,
+                attrs_list,
+                start_run,
+                end_run,
+                span_rtl,
+            );
+
+            merge_fallback_glyphs(
+                glyphs,
+                glyph_start,
+                span_rtl,
+                &mut missing,
+                fb_glyphs,
+                &fb_missing,
+                Some(&mut upgrades),
+                Some(&mut emojis),
+            );
+            if upgrades.is_empty() && emojis.is_empty() {
+                break;
+            }
+        }
+    }
+
+    // After little detour return to
     while !missing.is_empty() {
         let Some(font) = font_iter.next() else {
             break;
         };
 
-        log::trace!(
-            "Evaluating fallback with font '{}'",
-            font_iter.face_name(font.id())
-        );
         let mut fb_glyphs = Vec::new();
         let scratch = font_iter.shape_caches();
         let fb_missing = shape_fallback(
@@ -381,49 +426,71 @@ fn shape_run(
             span_rtl,
         );
 
-        // Keep clusters that were missing, and not missing in the fallback font
-        fb_glyphs
-            .retain(|glyph| missing.contains(&glyph.start) && !fb_missing.contains(&glyph.start));
-
-        // Update missing
-        let mut added = HashSet::default();
-        for fb_glyph in &fb_glyphs {
-            let start = fb_glyph.start;
-            let end = fb_glyph.end;
-
-            for i in start..end {
-                missing.remove(&i);
-                added.insert(i);
-            }
-        }
-
-        if added.is_empty() {
-            continue;
-        }
-
-        // Remove prior glyphs
-        glyphs.retain(|glyph| !added.contains(&glyph.start));
-
-        // Sort the new glyphs in to maintain monotonicity.
-        glyphs.extend(fb_glyphs);
-        if span_rtl {
-            (&mut glyphs[glyph_start..]).sort_by(|a, b| b.start.cmp(&a.start));
-        } else {
-            (&mut glyphs[glyph_start..]).sort_by(|a, b| a.start.cmp(&b.start));
-        }
+        merge_fallback_glyphs(
+            glyphs,
+            glyph_start,
+            span_rtl,
+            &mut missing,
+            fb_glyphs,
+            &fb_missing,
+            None,
+            None,
+        );
     }
 
     // Debug missing font fallbacks
     font_iter.check_missing(&line[start_run..end_run]);
 
-    /*
-    for glyph in glyphs.iter() {
-        log::trace!("'{}': {}, {}, {}, {}", &line[glyph.start..glyph.end], glyph.x_advance, glyph.y_advance, glyph.x_offset, glyph.y_offset);
-    }
-    */
-
     // Restore the scripts buffer.
     font_system.shape_buffer.scripts = scripts;
+}
+
+fn merge_fallback_glyphs(
+    glyphs: &mut Vec<ShapeGlyph>,
+    glyph_start: usize,
+    span_rtl: bool,
+    missing: &mut HashSet<usize>,
+    mut fb_glyphs: Vec<ShapeGlyph>,
+    fb_missing: &HashSet<usize>,
+    mut upgrades: Option<&mut HashSet<usize>>,
+    mut emojis: Option<&mut HashSet<usize>>,
+) {
+    // Keep clusters that were missing/upgradeable and not missing in the fallback font
+    fb_glyphs.retain(|glyph| {
+        (missing.contains(&glyph.start)
+            || upgrades.as_ref().is_some_and(|u| u.contains(&glyph.start)))
+            && !fb_missing.contains(&glyph.start)
+    });
+
+    let mut added = HashSet::default();
+    for fb_glyph in &fb_glyphs {
+        for i in fb_glyph.start..fb_glyph.end {
+            missing.remove(&i);
+            if let Some(emojis) = &mut emojis {
+                emojis.remove(&i);
+            }
+            if let Some(upgrades) = &mut upgrades {
+                upgrades.remove(&i);
+            }
+            added.insert(i);
+        }
+    }
+    if added.is_empty() {
+        return;
+    }
+
+    // Remove prior glyphs
+    glyphs
+        .extract_if(glyph_start.., |glyph| added.contains(&glyph.start))
+        .for_each(drop);
+
+    // Sort glyphs in to maintain monotonicity.
+    glyphs.extend(fb_glyphs);
+    if span_rtl {
+        glyphs[glyph_start..].sort_by_key(|a| core::cmp::Reverse(a.start));
+    } else {
+        glyphs[glyph_start..].sort_by_key(|a| a.start);
+    }
 }
 
 #[cfg(feature = "shape-run-cache")]
