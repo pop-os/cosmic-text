@@ -5,8 +5,8 @@
 use crate::fallback::FontFallbackIter;
 use crate::{
     math, Align, Attrs, AttrsList, CacheKeyFlags, Color, DecorationMetrics, DecorationSpan,
-    Ellipsize, EllipsizeHeightLimit, Family, Font, FontSystem, GlyphDecorationData, Hinting,
-    LayoutGlyph, LayoutLine, Metrics, Wrap,
+    Ellipsize, EllipsizeHeightLimit, Family, Font, FontSystem, GlyphDecorationData, HashSet,
+    Hinting, LayoutGlyph, LayoutLine, Metrics, Wrap,
 };
 #[cfg(not(feature = "std"))]
 use alloc::{format, vec, vec::Vec};
@@ -126,6 +126,14 @@ pub struct ShapeBuffer {
     /// Buffer for shape words.
     words: Vec<ShapeWord>,
 
+    /// Decoration data for the shape spans of the line currently being laid
+    /// out, stored flat. `span_decoration_offsets` holds the per-span
+    /// boundaries into this buffer. Cleared and refilled on every layout.
+    span_decoration_data: Vec<(Range<usize>, GlyphDecorationData)>,
+
+    /// For each shape span, the range of its entries in `span_decoration_data`.
+    span_decoration_offsets: Vec<Range<usize>>,
+
     /// Buffers for visual lines.
     visual_lines: Vec<VisualLine>,
     cached_visual_lines: Vec<VisualLine>,
@@ -149,7 +157,7 @@ fn shape_fallback(
     start_run: usize,
     end_run: usize,
     span_rtl: bool,
-) -> Vec<usize> {
+) -> HashSet<usize> {
     let run = &line[start_run..end_run];
 
     let font_scale = font.metrics().units_per_em as f32;
@@ -180,7 +188,7 @@ fn shape_fallback(
     let mut rb_font_features = Vec::new();
 
     // Convert attrs::Feature to harfrust::Feature
-    for feature in &attrs.font_features.features {
+    for feature in attrs.font_features.iter() {
         rb_font_features.push(harfrust::Feature::new(
             harfrust::Tag::new(feature.tag.as_bytes()),
             feature.value,
@@ -220,20 +228,23 @@ fn shape_fallback(
         }
     };
 
-    let glyph_buffer = font
-        .shaper()
-        .shape_with_plan(shape_plan, buffer, &rb_font_features);
+    let glyph_buffer = font.shaper().shape(
+        buffer,
+        harfrust::ShapeOptions::new()
+            .plan(Some(shape_plan))
+            .features(&rb_font_features),
+    );
     let glyph_infos = glyph_buffer.glyph_infos();
     let glyph_positions = glyph_buffer.glyph_positions();
 
-    let mut missing = Vec::new();
+    let mut missing = HashSet::default();
     glyphs.reserve(glyph_infos.len());
     let glyph_start = glyphs.len();
     for (info, pos) in glyph_infos.iter().zip(glyph_positions.iter()) {
         let start_glyph = start_run + info.cluster as usize;
 
         if info.glyph_id == 0 {
-            missing.push(start_glyph);
+            missing.insert(start_glyph);
         }
 
         let attrs = attrs_list.get_span(start_glyph);
@@ -348,23 +359,24 @@ fn shape_run(
     };
 
     let run = &line[start_run..end_run];
-    let mut upgrades = Vec::new();
-    let mut missing_emojis = Vec::new();
+    let mut upgrades = HashSet::default();
+    let mut emojis = HashSet::default();
 
     if (!font.color || !missing.is_empty()) && !run.is_ascii() {
         for (offset, grapheme) in run.grapheme_indices(true) {
             if !grapheme.is_ascii() && emojis::get(grapheme).is_some() {
                 let pos = start_run + offset;
                 if missing.contains(&pos) {
-                    missing_emojis.push(pos);
+                    emojis.insert(pos);
                 } else if !font.color {
-                    upgrades.push(pos);
+                    upgrades.insert(pos);
                 }
             }
         }
     }
 
-    if !upgrades.is_empty() || !missing_emojis.is_empty() {
+    // Emojis go first to avoid drawing those drudge monotones
+    if !upgrades.is_empty() || !emojis.is_empty() {
         for emoji_font in font_iter.emoji_fonts() {
             let mut fb_glyphs = Vec::new();
             let scratch = font_iter.shape_caches();
@@ -382,18 +394,20 @@ fn shape_run(
             merge_fallback_glyphs(
                 glyphs,
                 glyph_start,
+                span_rtl,
                 &mut missing,
-                &mut upgrades,
                 fb_glyphs,
-                fb_missing,
-                Some(&mut missing_emojis),
+                &fb_missing,
+                Some(&mut upgrades),
+                Some(&mut emojis),
             );
-            if upgrades.is_empty() && missing_emojis.is_empty() {
+            if upgrades.is_empty() && emojis.is_empty() {
                 break;
             }
         }
     }
 
+    // After little detour return to
     while !missing.is_empty() {
         let Some(font) = font_iter.next() else {
             break;
@@ -412,14 +426,14 @@ fn shape_run(
             span_rtl,
         );
 
-        // Insert all matching glyphs
         merge_fallback_glyphs(
             glyphs,
             glyph_start,
+            span_rtl,
             &mut missing,
-            &mut upgrades,
             fb_glyphs,
-            fb_missing,
+            &fb_missing,
+            None,
             None,
         );
     }
@@ -434,66 +448,48 @@ fn shape_run(
 fn merge_fallback_glyphs(
     glyphs: &mut Vec<ShapeGlyph>,
     glyph_start: usize,
-    missing: &mut Vec<usize>,
-    upgrades: &mut Vec<usize>,
-    fb_glyphs: Vec<ShapeGlyph>,
-    fb_missing: Vec<usize>,
-    mut missing_emojis: Option<&mut Vec<usize>>,
+    span_rtl: bool,
+    missing: &mut HashSet<usize>,
+    mut fb_glyphs: Vec<ShapeGlyph>,
+    fb_missing: &HashSet<usize>,
+    mut upgrades: Option<&mut HashSet<usize>>,
+    mut emojis: Option<&mut HashSet<usize>>,
 ) {
-    let mut fb_i = 0;
-    while fb_i < fb_glyphs.len() {
-        let start = fb_glyphs[fb_i].start;
-        let end = fb_glyphs[fb_i].end;
+    // Keep clusters that were missing/upgradeable and not missing in the fallback font
+    fb_glyphs.retain(|glyph| {
+        (missing.contains(&glyph.start)
+            || upgrades.as_ref().is_some_and(|u| u.contains(&glyph.start)))
+            && !fb_missing.contains(&glyph.start)
+    });
 
-        let is_found = missing.contains(&start);
-        let upgradeable = upgrades.contains(&start);
-        if fb_missing.contains(&start) || (!is_found && !upgradeable) {
-            fb_i += 1;
-            continue;
-        }
-
-        if is_found {
-            missing.retain(|&m| m < start || m >= end);
-            if let Some(missing_emojis) = missing_emojis.as_deref_mut() {
-                missing_emojis.retain(|&m| m < start || m >= end);
+    let mut added = HashSet::default();
+    for fb_glyph in &fb_glyphs {
+        for i in fb_glyph.start..fb_glyph.end {
+            missing.remove(&i);
+            if let Some(emojis) = &mut emojis {
+                emojis.remove(&i);
             }
-        }
-
-        if upgradeable {
-            upgrades.retain(|&u| u < start || u >= end);
-        }
-
-        if let Some(block_lo) = glyphs[glyph_start..]
-            .iter()
-            .position(|g| g.start >= start && g.end <= end)
-            .map(|p| glyph_start + p)
-        {
-            let mut block_hi = block_lo;
-            while block_hi < glyphs.len()
-                && glyphs[block_hi].start >= start
-                && glyphs[block_hi].end <= end
-            {
-                block_hi += 1;
+            if let Some(upgrades) = &mut upgrades {
+                upgrades.remove(&i);
             }
-            let mut count = 0;
-            while fb_i + count < fb_glyphs.len()
-                && fb_glyphs[fb_i + count].start >= start
-                && fb_glyphs[fb_i + count].end <= end
-            {
-                count += 1;
-            }
-            glyphs.splice(
-                block_lo..block_hi,
-                fb_glyphs[fb_i..fb_i + count].iter().cloned(),
-            );
-            fb_i += count;
-
-            if missing.is_empty() && upgrades.is_empty() {
-                break;
-            }
-        } else {
-            fb_i += 1;
+            added.insert(i);
         }
+    }
+    if added.is_empty() {
+        return;
+    }
+
+    // Remove prior glyphs
+    glyphs
+        .extract_if(glyph_start.., |glyph| added.contains(&glyph.start))
+        .for_each(drop);
+
+    // Sort glyphs in to maintain monotonicity.
+    glyphs.extend(fb_glyphs);
+    if span_rtl {
+        glyphs[glyph_start..].sort_by_key(|a| core::cmp::Reverse(a.start));
+    } else {
+        glyphs[glyph_start..].sort_by_key(|a| a.start);
     }
 }
 
@@ -751,6 +747,8 @@ impl ShapeGlyph {
             x,
             y,
             w,
+            ascender: font_size * self.ascent,
+            descender: font_size * self.descent,
             level,
             x_offset: self.x_offset,
             y_offset: self.y_offset,
@@ -907,11 +905,16 @@ impl ShapeWord {
 
         if is_simple_ascii && !word.is_empty() && {
             let attrs_start = attrs_list.get_span(word_range.start);
+            // The fast path shapes the whole word with `attrs_start`. Besides
+            // the explicit spans, an uncovered gap falls back to the defaults,
+            // so reject the fast path when those differ (e.g. a styled prefix
+            // with a default tail, otherwise shaped with the prefix's font).
             attrs_list.spans_iter().all(|(other_range, other_attrs)| {
                 word_range.end <= other_range.start
                     || other_range.end <= word_range.start
                     || attrs_start.compatible(&other_attrs.as_attrs())
-            })
+            }) && (attrs_list.spans.gaps(&word_range).next().is_none()
+                || attrs_start.compatible(&attrs_list.defaults()))
         } {
             shaping.run(
                 &mut glyphs,
@@ -976,10 +979,7 @@ impl ShapeWord {
 pub struct ShapeSpan {
     pub level: unicode_bidi::Level,
     pub words: Vec<ShapeWord>,
-    /// Decoration data per user-level attr span within this shape span.
-    /// Each entry maps a byte range to its decoration config and font metrics.
-    /// Empty when no decorations are active.
-    pub decoration_spans: Vec<(Range<usize>, GlyphDecorationData)>,
+    pub byte_range: Range<usize>,
 }
 
 impl ShapeSpan {
@@ -990,7 +990,7 @@ impl ShapeSpan {
         Self {
             level: unicode_bidi::Level::ltr(),
             words: Vec::default(),
-            decoration_spans: Vec::new(),
+            byte_range: 0..0,
         }
     }
 
@@ -1178,11 +1178,23 @@ impl ShapeSpan {
 
         self.level = level;
         self.words = words;
+        self.byte_range = span_range;
 
-        // Build decoration spans: one entry per user-level attr span that has
-        // decorations within this shape span's byte range.  Font metrics come from
-        // the primary font (first shaped glyph), following Pango convention.
-        self.decoration_spans.clear();
+        // Cache buffer for future reuse.
+        font_system.shape_buffer.words = cached_words;
+    }
+
+    /// The decoration spans for this shape span, resolved from the current
+    /// attrs. They are appended to the reusable scratch buffer in
+    /// `font_system` and the range of the appended entries is returned.
+    /// Font metrics come from the primary font (first shaped glyph),
+    /// following Pango convention.
+    pub(crate) fn decorations_into(
+        &self,
+        attrs_list: &AttrsList,
+        font_system: &mut FontSystem,
+    ) -> Range<usize> {
+        let span_range = self.byte_range.clone();
 
         // Early-out: skip font lookup and span iteration when no decorations exist.
         // For plain text (the common case) this is a single bool check.
@@ -1192,69 +1204,44 @@ impl ShapeSpan {
                 let end = range.end.min(span_range.end);
                 start < end && attr_owned.as_attrs().text_decoration.has_decoration()
             });
+        if !any_decoration {
+            let len = font_system.shape_buffer.span_decoration_data.len();
+            return len..len;
+        }
 
-        if any_decoration {
-            // Get font metrics once from the primary glyph of this shape span
-            let primary_metrics = self
-                .words
-                .iter()
-                .flat_map(|w| w.glyphs.first())
-                .next()
-                .and_then(|glyph| {
-                    font_system
-                        .get_font(glyph.font_id, glyph.font_weight)
-                        .map(|font| decoration_metrics(&font))
-                });
+        // Get font metrics once from the primary glyph of this shape span
+        let primary_metrics = self
+            .words
+            .iter()
+            .flat_map(|w| w.glyphs.first())
+            .next()
+            .and_then(|glyph| {
+                font_system
+                    .get_font(glyph.font_id, glyph.font_weight)
+                    .map(|font| decoration_metrics(&font))
+            });
 
-            if let Some((ul_metrics, st_metrics, ascent)) = primary_metrics {
-                // Track which sub-ranges of span_range are covered by explicit spans
-                let mut covered_end = span_range.start;
+        let out = &mut font_system.shape_buffer.span_decoration_data;
+        let start = out.len();
 
-                for (range, attr_owned) in attrs_list.spans_iter() {
-                    // Compute intersection with our shape span's byte range
-                    let start = range.start.max(span_range.start);
-                    let end = range.end.min(span_range.end);
-                    if start >= end {
-                        continue;
-                    }
+        if let Some((ul_metrics, st_metrics, ascent)) = primary_metrics {
+            // Track which sub-ranges of span_range are covered by explicit spans
+            let mut covered_end = span_range.start;
 
-                    // Check the gap before this span (covered by defaults)
-                    if covered_end < start {
-                        let default_attrs = attrs_list.defaults();
-                        if default_attrs.text_decoration.has_decoration() {
-                            self.decoration_spans.push((
-                                covered_end..start,
-                                GlyphDecorationData {
-                                    text_decoration: default_attrs.text_decoration,
-                                    underline_metrics: ul_metrics,
-                                    strikethrough_metrics: st_metrics,
-                                    ascent,
-                                },
-                            ));
-                        }
-                    }
-                    covered_end = end;
-
-                    let attrs = attr_owned.as_attrs();
-                    if attrs.text_decoration.has_decoration() {
-                        self.decoration_spans.push((
-                            start..end,
-                            GlyphDecorationData {
-                                text_decoration: attrs.text_decoration,
-                                underline_metrics: ul_metrics,
-                                strikethrough_metrics: st_metrics,
-                                ascent,
-                            },
-                        ));
-                    }
+            for (range, attr_owned) in attrs_list.spans_iter() {
+                // Compute intersection with our shape span's byte range
+                let start = range.start.max(span_range.start);
+                let end = range.end.min(span_range.end);
+                if start >= end {
+                    continue;
                 }
 
-                // Check trailing gap (covered by defaults)
-                if covered_end < span_range.end {
+                // Check the gap before this span (covered by defaults)
+                if covered_end < start {
                     let default_attrs = attrs_list.defaults();
                     if default_attrs.text_decoration.has_decoration() {
-                        self.decoration_spans.push((
-                            covered_end..span_range.end,
+                        out.push((
+                            covered_end..start,
                             GlyphDecorationData {
                                 text_decoration: default_attrs.text_decoration,
                                 underline_metrics: ul_metrics,
@@ -1264,11 +1251,40 @@ impl ShapeSpan {
                         ));
                     }
                 }
+                covered_end = end;
+
+                let attrs = attr_owned.as_attrs();
+                if attrs.text_decoration.has_decoration() {
+                    out.push((
+                        start..end,
+                        GlyphDecorationData {
+                            text_decoration: attrs.text_decoration,
+                            underline_metrics: ul_metrics,
+                            strikethrough_metrics: st_metrics,
+                            ascent,
+                        },
+                    ));
+                }
+            }
+
+            // Check trailing gap (covered by defaults)
+            if covered_end < span_range.end {
+                let default_attrs = attrs_list.defaults();
+                if default_attrs.text_decoration.has_decoration() {
+                    out.push((
+                        covered_end..span_range.end,
+                        GlyphDecorationData {
+                            text_decoration: default_attrs.text_decoration,
+                            underline_metrics: ul_metrics,
+                            strikethrough_metrics: st_metrics,
+                            ascent,
+                        },
+                    ));
+                }
             }
         }
 
-        // Cache buffer for future reuse.
-        font_system.shape_buffer.words = cached_words;
+        start..out.len()
     }
 }
 
@@ -1528,7 +1544,7 @@ impl ShapeLine {
             ShapeSpan {
                 level,
                 words: vec![word],
-                decoration_spans: Vec::new(),
+                byte_range: 0..0,
             }
         });
 
@@ -2361,6 +2377,25 @@ impl ShapeLine {
         }
     }
 
+    /// Resolve the decoration spans of all shape spans into the reusable
+    /// scratch buffer of `font_system`, ready to be consumed by
+    /// `layout_to_buffer`.
+    pub(crate) fn fill_span_decorations(
+        &self,
+        attrs_list: &AttrsList,
+        font_system: &mut FontSystem,
+    ) {
+        font_system.shape_buffer.span_decoration_data.clear();
+        font_system.shape_buffer.span_decoration_offsets.clear();
+        for span in &self.spans {
+            let span_range = span.decorations_into(attrs_list, font_system);
+            font_system
+                .shape_buffer
+                .span_decoration_offsets
+                .push(span_range);
+        }
+    }
+
     pub fn layout_to_buffer(
         &self,
         scratch: &mut ShapeBuffer,
@@ -2803,11 +2838,7 @@ impl ShapeLine {
                                         font_size,
                                         Some(SpanWordGlyphPos::with_wordglyph(
                                             span_index,
-                                            if i > 0 && span.words[i - 1].blank {
-                                                WordGlyphPos::new(i - 1, 0)
-                                            } else {
-                                                WordGlyphPos::new(i, 0)
-                                            },
+                                            WordGlyphPos::new(i, 0),
                                         )),
                                         width_opt,
                                         ellipsize,
@@ -2939,7 +2970,12 @@ impl ShapeLine {
                     let deco_spans: &[(Range<usize>, GlyphDecorationData)] = if is_ellipsis {
                         &[]
                     } else {
-                        &self.spans[r.span].decoration_spans
+                        scratch
+                            .span_decoration_offsets
+                            .get(r.span)
+                            .map_or(&[][..], |range| {
+                                &scratch.span_decoration_data[range.start..range.end]
+                            })
                     };
                     // Cursor into deco_spans — advances forward as glyphs are
                     // emitted in byte order, giving amortized O(1) lookup.
@@ -2980,14 +3016,12 @@ impl ShapeLine {
                                 _ => font_size,
                             };
 
-                            let mut x_advance = glyph_font_size.mul_add(
-                                glyph.x_advance,
-                                if word.blank {
+                            let mut x_advance = glyph_font_size * glyph.x_advance
+                                + if word.blank {
                                     justification_expansion
                                 } else {
                                     0.0
-                                },
-                            );
+                                };
                             if let Some(match_em_width) = match_mono_em_width {
                                 // Round to nearest monospace width
                                 x_advance = ((x_advance / match_em_width).round()) * match_em_width;
@@ -3043,9 +3077,12 @@ impl ShapeLine {
                                 .get(deco_cursor)
                                 .filter(|(range, _)| glyph.start >= range.start);
                             let glyph_idx = glyphs.len() - 1;
+                            // Only extend a span that ends at this glyph, so
+                            // two equally decorated ranges with undecorated
+                            // glyphs between them stay separate spans.
                             let extends = matches!(
                                 (decorations.last(), &glyph_deco),
-                                (Some(span), Some((_, d))) if span.data == *d
+                                (Some(span), Some((_, d))) if span.data == *d && span.glyph_range.end == glyph_idx
                             );
                             if extends {
                                 if let Some(last) = decorations.last_mut() {
