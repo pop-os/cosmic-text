@@ -832,6 +832,7 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
                     //TODO: align to layout lines
                     scroll.vertical += pixels;
                     buffer.set_scroll(scroll);
+                    buffer.shape_until_scroll(font_system, false);
                 });
             }
         }
