@@ -117,6 +117,11 @@ pub struct ShapeBuffer {
     /// Buffer for holding unicode text.
     harfrust_buffer: Option<harfrust::UnicodeBuffer>,
 
+    /// Language passed to the shaper, taken from the [`FontSystem`] locale. harfrust does not
+    /// fall back to the system locale when a buffer has no language, so without this a font's
+    /// `locl` feature never applies.
+    pub(crate) language: Option<harfrust::Language>,
+
     /// Temporary buffers for scripts.
     scripts: Vec<Script>,
 
@@ -178,6 +183,9 @@ fn shape_fallback(
         buffer.push_str(&run.replace('\t', " "));
     } else {
         buffer.push_str(run);
+    }
+    if let Some(language) = &scratch.language {
+        buffer.set_language(language.clone());
     }
     buffer.guess_segment_properties();
 
