@@ -3,9 +3,9 @@
 #[cfg(not(feature = "std"))]
 use core_maths::CoreFloat;
 
-use crate::{Color, DecorationSpan, LayoutRun, PhysicalGlyph, UnderlineStyle};
 #[cfg(feature = "swash")]
-use crate::{FontSystem, SwashCache};
+use crate::SwashCache;
+use crate::{Color, DecorationSpan, FontSystem, LayoutRun, PhysicalGlyph, UnderlineStyle};
 
 /// Custom renderer for buffers and editors
 pub trait Renderer {
