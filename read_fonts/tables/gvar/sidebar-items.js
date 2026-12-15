@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["SelectedGvar"],"struct":["DeltaBuffers","GlyphDelta","GlyphVariationDataHeader","GlyphVariationDataHeaderExtended","Gvar","GvarExtended","GvarFlags","SharedTuples","U16Or32"],"type":["GlyphVariationData"]};

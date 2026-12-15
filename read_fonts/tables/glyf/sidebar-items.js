@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["PHANTOM_POINT_COUNT"],"enum":["Anchor","Glyph"],"fn":["is_hint_reliant"],"mod":["bytecode","outline"],"struct":["Component","CompositeGlyph","CompositeGlyphFlags","CurvePoint","Glyf","PointFlags","PointMarker","SimpleGlyph","SimpleGlyphFlags","Transform"],"trait":["PointCoord"]};

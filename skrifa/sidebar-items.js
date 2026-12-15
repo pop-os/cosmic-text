@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DrawMemory","DropoutControl","GlyphSource","HintEngine","OutlineSource","RasterTarget","ScaleError"],"externcrate":["raw"],"mod":["font"],"struct":["DrawnMetrics","Font","GlyphId","GlyphSourceOrder","HintOptions","RasterPolicy","ScalerFont","ScalerOutline","ScalerSource","Tag"],"trait":["PathSink"]};

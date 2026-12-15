@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BaseAxis","BaseCoord"],"fn":["horizontal_baseline_tag_for_script"],"mod":["baseline_tags"],"struct":["Axis","Base","BaseCoordFormat1","BaseCoordFormat2","BaseCoordFormat3","BaseInstance","BaseLangSysRecord","BaseScript","BaseScriptList","BaseScriptRecord","BaseTagList","BaseValue","BaseValues","FeatMinMaxRecord","MinMax"]};

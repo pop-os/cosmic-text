@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Encoding"],"fn":["language_id_to_bcp47"],"struct":["CharIter","LangTagRecord","MacRomanMapping","Name","NameId","NameRecord","NameString"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"struct":["Encoding","MasterAxis","MultipleMaster","Subfont","Type1Font","Type1Instance"]};

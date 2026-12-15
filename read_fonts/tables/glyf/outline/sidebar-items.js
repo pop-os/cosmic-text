@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["PathContourStart"],"fn":["contour_to_path","outline_to_path"],"struct":["BufferLengths","Buffers","GlyphZone","Outline","OutlinePlan","OutlineRef","OutlineTables","Scale26Dot6","ScaleF32","Unscaled"],"trait":["Hinter","OutlineContext","Scale"]};

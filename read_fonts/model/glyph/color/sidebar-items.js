@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Brush","ColorVersion","CompositeMode","Extend","PaintCached"],"struct":["Color","ColorGlyph","ColorGlyphs","ColorStop","Palette","PaletteType","Palettes"],"trait":["PaintSink"]};
