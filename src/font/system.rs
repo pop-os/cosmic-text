@@ -26,22 +26,13 @@ pub struct FontMatchKey {
     pub(crate) font_weight: u16,
     pub(crate) font_stretch: u16,
     pub(crate) id: fontdb::ID,
-    pub(crate) variable_weight_match: bool,
 }
 
 impl FontMatchKey {
-    fn new(attrs: &Attrs, face: &FaceInfo, db: &fontdb::Database) -> FontMatchKey {
+    fn new(attrs: &Attrs, face: &FaceInfo) -> FontMatchKey {
         // TODO: smarter way of detecting emoji
         let not_emoji = !face.post_script_name.contains("Emoji");
         let font_weight_diff = attrs.weight.0.abs_diff(face.weight.0);
-
-        let variable_weight_match = font_weight_diff != 0
-            && db.with_face_data(face.id, |font_data, face_index| {
-                let font_ref = skrifa::FontRef::from_index(font_data, face_index).ok()?;
-                let axis = font_ref.axes().get_by_tag(skrifa::Tag::new(b"wght"))?;
-                let w = attrs.weight.0 as f32;
-                Some(w >= axis.min_value() && w <= axis.max_value())
-            }) == Some(Some(true));
         let font_weight = face.weight.0;
         let font_stretch_diff = attrs.stretch.to_number().abs_diff(face.stretch.to_number());
         let font_stretch = face.stretch.to_number();
@@ -64,7 +55,6 @@ impl FontMatchKey {
             font_weight,
             font_stretch,
             id,
-            variable_weight_match,
         }
     }
 }
@@ -152,6 +142,13 @@ pub struct FontSystem {
 
     /// Cache for font matches.
     font_matches_cache: HashMap<FontMatchAttrs, Arc<Vec<FontMatchKey>>>,
+
+    /// Cache of variable-font `wght` axis ranges by face, filled
+    /// lazily by [`FontSystem::variable_weight_match`]: `None` for a
+    /// face with no `wght` axis. Opening a face to ask is the
+    /// expensive part, so it happens only for faces that are real
+    /// fallback candidates, and at most once per face.
+    variable_weight_cache: HashMap<fontdb::ID, Option<(f32, f32)>>,
 
     /// Scratch buffer for shaping and laying out.
     pub(crate) shape_buffer: ShapeBuffer,
@@ -339,6 +336,7 @@ impl FontSystem {
             per_script_monospace_font_ids,
             font_cache: HashMap::default(),
             font_matches_cache: HashMap::default(),
+            variable_weight_cache: HashMap::default(),
             font_codepoint_support_info_cache: HashMap::default(),
             monospace_fallbacks_buffer: BTreeSet::default(),
             #[cfg(feature = "shape-run-cache")]
@@ -367,6 +365,7 @@ impl FontSystem {
     /// Get a mutable reference to the database.
     pub fn db_mut(&mut self) -> &mut fontdb::Database {
         self.font_matches_cache.clear();
+        self.variable_weight_cache.clear();
         &mut self.db
     }
 
@@ -433,6 +432,24 @@ impl FontSystem {
         })
     }
 
+    /// Whether face `id` is a variable font whose `wght` axis covers
+    /// `weight`, so it can serve a weight it is not registered at.
+    /// Computed on first ask for a face (which opens its file) and
+    /// cached after that.
+    pub(crate) fn variable_weight_match(&mut self, id: fontdb::ID, weight: fontdb::Weight) -> bool {
+        let range = self.variable_weight_cache.entry(id).or_insert_with(|| {
+            self.db
+                .with_face_data(id, |font_data, face_index| {
+                    let font_ref = skrifa::FontRef::from_index(font_data, face_index).ok()?;
+                    let axis = font_ref.axes().get_by_tag(skrifa::Tag::new(b"wght"))?;
+                    Some((axis.min_value(), axis.max_value()))
+                })
+                .flatten()
+        });
+        let w = weight.0 as f32;
+        range.is_some_and(|(min, max)| w >= min && w <= max)
+    }
+
     pub fn get_font_matches(&mut self, attrs: &Attrs<'_>) -> Arc<Vec<FontMatchKey>> {
         // Clear the cache first if it reached the size limit
         if self.font_matches_cache.len() >= Self::FONT_MATCHES_CACHE_SIZE_LIMIT {
@@ -450,7 +467,7 @@ impl FontSystem {
                 let mut font_match_keys = self
                     .db
                     .faces()
-                    .map(|face| FontMatchKey::new(attrs, face, &self.db))
+                    .map(|face| FontMatchKey::new(attrs, face))
                     .collect::<Vec<_>>();
 
                 // Sort so we get the keys with weight_offset=0 first
@@ -476,7 +493,7 @@ impl FontSystem {
                         font_match_keys.insert(0, match_key);
                     } else if let Some(face) = self.db.face(id) {
                         // else insert in front
-                        let match_key = FontMatchKey::new(attrs, face, &self.db);
+                        let match_key = FontMatchKey::new(attrs, face);
                         font_match_keys.insert(0, match_key);
                     } else {
                         log::error!("Could not get face from db, that should've been there.");
@@ -552,5 +569,35 @@ impl<T> Deref for BorrowedWithFontSystem<'_, T> {
 impl<T> DerefMut for BorrowedWithFontSystem<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cached `wght` ranges describe faces in the database, so
+    /// mutating the database through `db_mut` must clear them: a face
+    /// replaced after the cache was filled must be judged by its own
+    /// data, not by the range cached for the face before it.
+    #[test]
+    fn variable_weight_cache_clears_when_db_mutated() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../../fonts/InterVariable.ttf").to_vec());
+        let mut font_system = FontSystem::new_with_locale_and_db(String::from("en-US"), db);
+
+        let variable_id = font_system.db().faces().next().unwrap().id;
+        assert!(font_system.variable_weight_match(variable_id, fontdb::Weight(900)));
+        assert!(!font_system.variable_weight_cache.is_empty());
+
+        // Replace the variable face with a static one.
+        font_system.db_mut().remove_face(variable_id);
+        font_system
+            .db_mut()
+            .load_font_data(include_bytes!("../../fonts/Inter-Regular.ttf").to_vec());
+        assert!(font_system.variable_weight_cache.is_empty());
+
+        let static_id = font_system.db().faces().next().unwrap().id;
+        assert!(!font_system.variable_weight_match(static_id, fontdb::Weight(900)));
     }
 }
