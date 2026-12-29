@@ -1510,21 +1510,30 @@ impl Buffer {
             Motion::Vertical(px) => {
                 // TODO more efficient, use layout run line height
                 let lines = px / self.metrics().line_height as i32;
+                // Stop at the edges of the buffer, since `px` can be practically infinite
                 match lines.cmp(&0) {
                     cmp::Ordering::Less => {
                         for _ in 0..-lines {
+                            let previous = cursor;
                             (cursor, cursor_x_opt) =
                                 self.cursor_motion(font_system, cursor, cursor_x_opt, Motion::Up)?;
+                            if cursor == previous {
+                                break;
+                            }
                         }
                     }
                     cmp::Ordering::Greater => {
                         for _ in 0..lines {
+                            let previous = cursor;
                             (cursor, cursor_x_opt) = self.cursor_motion(
                                 font_system,
                                 cursor,
                                 cursor_x_opt,
                                 Motion::Down,
                             )?;
+                            if cursor == previous {
+                                break;
+                            }
                         }
                     }
                     cmp::Ordering::Equal => {}
