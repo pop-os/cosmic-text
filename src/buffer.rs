@@ -169,10 +169,19 @@ impl LayoutRun<'_> {
             }
         }
         // in mixed BiDi the last logical glyph may not be the last visual glyph.
+        // So take the glyph at the trailing edge of a cluster based on direction.
+        // The trailing edge doesn't necessarily belong to the last glyph in a cluster.
+        let mut end = None;
         for (glyph_i, glyph) in self.glyphs.iter().enumerate() {
             if cursor.index == glyph.end {
-                return Some((glyph_i, glyph.w));
+                end = Some((glyph_i, glyph.w));
+                if glyph.level.is_rtl() {
+                    break;
+                }
             }
+        }
+        if end.is_some() {
+            return end;
         }
         if self.glyphs.is_empty() {
             return Some((0, 0.0));
